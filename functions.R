@@ -6,7 +6,7 @@
 ## by expanding the methodology into a broader framework.
 ## Users interested in collaboration are welcome to email jay.jaehyuk.jang@rutgers.edu.
 ##
-## Author: Jaehyuk Jang
+## Author: Jaehyuk Jang and Suehyun Kim
 ## References: 
 ## [1] Jang, Jaehyuk, Suehyun Kim, and Kwonsang Lee. "Improving Causal Estimation by Mixing Samples to Address Weak Overlap in Observational Studies." arXiv preprint arXiv:2411.10801 (2024).
 ## [2] Hainmueller, Jens. "Entropy balancing for causal effects: A multivariate reweighting method to produce balanced samples in observational studies." Political analysis 20.1 (2012): 25-46.
@@ -14,18 +14,16 @@
 ## [4] https://github.com/kosukeimai/CBPS
 ##
 ##
-## Last Updated: 06/02/2025
+## Last Updated: 12/22/2026
 
 
 
 ############
 ## Libraries
 ############
-library(WeightIt)
-library(CBPS)
-library(numDeriv)
 library(dplyr)
-library(nleqslv)
+library(foreach)
+# Method-specific packages are called by namespace only when needed.
 
 
 
@@ -116,7 +114,8 @@ find_beta = function(X, Z, beta_init, delta) {
     sum_psi = colSums(psi.star)
     return(sum_psi)
   }
-  root_result = tryCatch({nleqslv(beta_init, function(beta) sigma_psi(beta, X, Z, delta), control = list(maxit = 10000))},
+  if (!requireNamespace("nleqslv", quietly = TRUE)) stop("MIPW requires the nleqslv package.")
+  root_result = tryCatch({nleqslv::nleqslv(beta_init, function(beta) sigma_psi(beta, X, Z, delta), control = list(maxit = 10000))},
                          error = function(e) stop("Non-finite value in estimating coefficients of mixed propensity score"))
   return(root_result$x)
 }
@@ -210,7 +209,7 @@ mipw.sandwich_variance_estimator = function(X, Y, Z, delta, weight = FALSE) {
                      cbind(A.10, A.11, zero.vector, zero.vector),
                      cbind(0, t(zero.vector), A.22, 0),
                      cbind(0, A.31, 0, A.33))
-      bread = ginv(bread1)
+      bread = MASS::ginv(bread1)
       Sigma = bread %*% meat %*% t(bread) / n
       p = dim(Sigma)[1]
       V = t(c(rep(0, p-2), 1, -1)) %*% Sigma %*% c(rep(0, p-2), 1, -1)
@@ -232,16 +231,100 @@ mipw.sandwich_variance_estimator = function(X, Y, Z, delta, weight = FALSE) {
 }
 
 
+## Overidentified mixed CBPS for the ATT with continuously updated model-based GMM.
+## X is already the formula's model matrix, including any requested intercept.
+mcbps.sandwich_variance_estimator = function(X, Y, Z, delta) {
+  n = nrow(X)
+  p = ncol(X)
+  if (!is.numeric(delta) || length(delta) != 1L || !is.finite(delta) || delta < 0 || delta >= 1)
+    stop("CBPS requires 0 <= delta < 1.")
+  if (is.factor(Z) && nlevels(Z) == 2L) Z = as.integer(Z) - 1L
+  if (!(is.numeric(Z) || is.logical(Z)) || length(Z) != n ||
+      !all(Z %in% c(0, 1)) || length(unique(Z)) != 2L)
+    stop("CBPS requires both treated and control observations.")
+  if (length(Y) != n || !all(is.finite(Y)) || !all(is.finite(X)))
+    stop("CBPS requires complete, aligned outcomes and covariates.")
+  design = qr(X)
+  if (!p || design$rank < p) stop("CBPS requires a full-rank model matrix.")
+
+  # An invertible change of basis improves conditioning without changing GMM.
+  X = qr.Q(design) * sqrt(n)
+  pi.hat = mean(Z)
+  a = 1 - delta
+  b = delta * pi.hat / (1 - pi.hat)
+  init = glm.fit(X, Z, family = binomial())
+  if (!init$converged || any(!is.finite(init$coefficients)))
+    stop("The initial logistic regression did not converge.")
+
+  moments = function(beta) {
+    eta = drop(X %*% beta)
+    e = plogis(eta)
+    odds = exp(eta)
+    mixed = a * odds + b
+    # Scale the MIPW score by 1/a^2 for stability near delta = 1.
+    # The inverse moment matrix compensates for this constant rescaling.
+    omega = if (delta == 0) 1 else (odds / mixed) * ((1 + odds) / (1 + mixed))
+    score = omega * (Z - e)
+    # Use the CBPS ATT normalization once, consistently in g, Omega and H.
+    balance = (Z - (1 - Z) * odds) / pi.hat
+    list(g = cbind(score * X, balance * X), odds = odds, e = e,
+         v = e * plogis(-eta), omega = omega)
+  }
+
+  # Average E_beta[g_i g_i' | X_i] over the original design. At delta = 0
+  # omega = 1, giving the ordinary overidentified ATT-CBPS matrix.
+  model_weight = function(m) {
+    SS = crossprod(X, (m$omega^2 * m$v) * X)
+    SB = crossprod(X, (m$omega * m$e / pi.hat) * X)
+    BB = crossprod(X, (m$odds / pi.hat^2) * X)
+    Omega = rbind(cbind(SS, SB), cbind(SB, BB)) / n
+    MASS::ginv(Omega)
+  }
+
+  # Recompute the model-based weight at each candidate coefficient vector.
+  criterion = function(beta) {
+    m = moments(beta)
+    if (any(!is.finite(m$g)) || any(!is.finite(m$odds))) return(Inf)
+    W = model_weight(m)
+    gbar = colMeans(m$g)
+    drop(crossprod(gbar, W %*% gbar))
+  }
+  fit = optim(init$coefficients, criterion, method = "BFGS",
+              control = list(maxit = 1000, reltol = 1e-12, ndeps = rep(1e-6, p)))
+  if (fit$convergence != 0L) stop("Overidentified CBPS did not converge.")
+
+  m = moments(fit$par)
+  w = unname(ifelse(Z == 1, 1, m$odds))
+  mu1 = mean(Y[Z == 1])
+  mu0 = weighted.mean(Y[Z == 0], w[Z == 0])
+
+  # First-order GMM sandwich under correct logistic specification.
+  # E[d g / d pi] = 0. H = -E[d g / d beta] for the two stacked blocks.
+  g = m$g
+  W = model_weight(m)
+  H = rbind(crossprod(X, (m$omega * m$v) * X),
+            crossprod(X, (m$e / pi.hat) * X)) / n
+  HW = crossprod(H, W)
+  L = solve(HW %*% H, HW)
+  control = (1 - Z) * w * (Y - mu0)
+  D = colMeans(control * X)
+  phi = (Z * (Y - mu1) - control - drop(g %*% crossprod(L, D))) / pi.hat
+  V = matrix(mean((phi - mean(phi))^2) / n, 1, 1)
+  list(V = V, est = mu1 - mu0, w = w)
+}
+
 ## (simple) mixing strategy to estimate the ATT
 mixit = function(formula, outcome, data, delta, by, weight = NULL, M = 200, ...) {
     # formula = formula-class variable (response ~ covariates)
-    # treat = column name of the observed outcome variable in data
+    # outcome = column name of the observed outcome variable in data
     # data = dataframe-type observed sample
     # delta = mixing proportion ( < 1)
     # by = implementation method (M-estimation or Algorithm)
-    # weight = weighting method via Mixing Algorithm-based method (glm, ebal, cbps)
+    # weight = M-estimation: NULL or "glm" for MIPW, "CBPS" for overidentified CBPS
+    #          Algorithm: "glm", "ebal" or "CBPS"
     # M = mixing algorithm resampling iterations
-    # ... = additional arguments are passed to `ebal` and `cbps`
+    # M-estimation with CBPS always uses continuously updated GMM.
+    # ... = additional arguments for ebal and CBPS in the Algorithm branch.
   
   mf = match.call(expand.dots = F)
   m = match(c("formula", "data"), names(mf), 0L)
@@ -259,7 +342,13 @@ mixit = function(formula, outcome, data, delta, by, weight = NULL, M = 200, ...)
   
   if (by == "M-estimation") {
     
-    out = mipw.sandwich_variance_estimator(X = X, Y = Y, Z = Z, delta = delta, weight = TRUE)
+    if (identical(weight, "CBPS")) {
+      if (...length() > 0L)
+        stop("M-estimation with CBPS always uses continuous updating. Remove extra arguments.")
+      out = mcbps.sandwich_variance_estimator(X, Y, Z, delta)
+    } else {
+      out = mipw.sandwich_variance_estimator(X = X, Y = Y, Z = Z, delta = delta, weight = TRUE)
+    }
           
   } else if (by == "Algorithm") {
     
@@ -284,7 +373,7 @@ mixit = function(formula, outcome, data, delta, by, weight = NULL, M = 200, ...)
         
         mix.weights <- foreach(m = 1:M, .combine = `+`) %do% {
           mix.data <- mix(treat = deparse(formula[[2]]), data = original.data, delta = delta)
-          eb.fit <- weightit(formula, data = mix.data, method = "ebal", estimand = "ATT", ...) %>% suppressWarnings %>% suppressMessages
+          eb.fit <- WeightIt::weightit(formula, data = mix.data, method = "ebal", estimand = "ATT", ...) %>% suppressWarnings %>% suppressMessages
           return((eb.fit$weights[Z == 0] - delta * (n.t / n.c)) / (1 - delta))
         } / M
         
@@ -293,7 +382,7 @@ mixit = function(formula, outcome, data, delta, by, weight = NULL, M = 200, ...)
         
         mix.weights <- foreach(m = 1:M, .combine = `+`) %do% {
           mix.data <- mix(treat = deparse(formula[[2]]), data = original.data, delta = delta)
-          cbps.fit <- CBPS(formula, data = mix.data, standardize = FALSE, ...) %>% quiet
+          cbps.fit <- CBPS::CBPS(formula, data = mix.data, standardize = FALSE, ...) %>% quiet
           return(((n.t / n) * cbps.fit$weights[Z==0] - delta * (n.t / n.c) ) / (1 - delta))
         } / M
         
